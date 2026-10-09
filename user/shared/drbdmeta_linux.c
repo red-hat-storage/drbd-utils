@@ -332,3 +332,8 @@ int v07_style_md_open_device(struct format *cfg)
 
 	return 0;
 }
+
+void flush_meta_data(struct format *cfg)
+{
+	fdatasync(cfg->md_fd);
+}

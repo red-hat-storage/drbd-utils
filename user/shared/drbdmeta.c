@@ -6635,7 +6635,7 @@ int v08_move_internal_md_after_resize(struct format *cfg)
 		 * the old region.  Without this, a crash between the two
 		 * writes could leave the old superblock zeroed while the
 		 * new one has not yet made it to disk. */
-		fdatasync(cfg->md_fd);
+		flush_meta_data(cfg);
 	}
 
 	if (!err && old_offset < cfg->bm_offset) {

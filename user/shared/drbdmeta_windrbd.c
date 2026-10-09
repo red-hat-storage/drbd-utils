@@ -280,3 +280,9 @@ uint32_t cbt_thin_zero(struct cbt_thin *thin, uint64_t bm_bytes_per_bit, uint64_
 void cbt_thin_close(struct cbt_thin *thin)
 {
 }
+
+void flush_meta_data(struct format *cfg)
+{
+	if (FlushFileBuffers(cfg->disk_handle) == 0)
+		fprintf(stderr, "Warning: Couldn't flush meta data to disk, error is %d\n", GetLastError());
+}

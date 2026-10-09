@@ -235,4 +235,6 @@ extern int dry_run;
 extern int force;
 extern int quiet;
 
+void flush_meta_data(struct format *cfg);
+
 #endif
