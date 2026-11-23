@@ -8,6 +8,8 @@ Unreleased
  * drbdmeta: commands that only read the meta data (cbt-dump, dump-md,
    ...) now work on read-only devices
 
+ * WinDRBD: support for "drbd2" netlink family. "drbd" is still supported.
+
 9.36.0
 -----------
  * drbdadm: raise the default cmd-timeout-short from 5 to 10 seconds;

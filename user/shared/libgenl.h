@@ -1147,5 +1147,6 @@ static inline __s32 nla_get_s32(const struct nlattr *nla)
 {
 	return *(__s32 *)nla_data(nla);
 }
+void close_genl_sock(struct genl_sock *s);
 
 #endif	/* LIBGENL_H */

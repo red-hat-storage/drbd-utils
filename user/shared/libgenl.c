@@ -465,4 +465,11 @@ bool genl_op_known(struct genl_family *family, int id)
 	return family->op_known[id];
 }
 
+void close_genl_sock(struct genl_sock *s)
+{
+	if (!s)
+		return;
+
+	close(s->s_fd);
+}
 /* Shared nla code from Lars has been moved to libnla.c */

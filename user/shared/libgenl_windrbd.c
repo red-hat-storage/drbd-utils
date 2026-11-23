@@ -204,6 +204,22 @@ int genl_recv_msgs(struct genl_sock *s, struct iovec *iov, char **err_desc, int 
 	return verify_header(s, iov, size, err_desc);
 }
 
+static char *query_family(struct genl_sock *s)
+{
+	static char netlink_family[GENL_NAMSIZ] = "drbd";
+	unsigned int unused;
+	int err;
+
+	/* If this returns an error, default to "drbd" */
+	if (DeviceIoControl(s->s_handle, IOCTL_WINDRBD_ROOT_GET_NETLINK_FAMILY_NAME, NULL, 0, netlink_family, sizeof(netlink_family), &unused, NULL) == 0) {
+		err = GetLastError();
+		dbg(1, "DeviceIoControl queriing netlink family failed, is this WinDRBD 1.2.15 or newer? Error is %d", err);
+	}
+	netlink_family[GENL_NAMSIZ - 1] = '\0';
+
+	return netlink_family;
+}
+
 struct genl_sock *genl_connect_to_family(struct genl_family *family, struct genl_connect_options *opts)
 {
 	struct genl_sock *s = NULL;
@@ -213,9 +229,17 @@ struct genl_sock *genl_connect_to_family(struct genl_family *family, struct genl
 	s = genl_connect(family->nl_groups);
 	if (!s)
 		dbg(1, "error creating netlink socket");
-	else
-		s->s_family = family;
-
+	else {
+		/* We support only one netlink family per kernel module */
+		char *the_family = query_family(s);
+		if (strcmp(the_family, family->name) == 0)
+			s->s_family = family;
+		else {
+			CloseHandle(s->s_handle);
+			free(s);
+			return NULL;
+		}
+	}
 	return s;
 }
 
@@ -239,3 +263,10 @@ bool genl_op_known(struct genl_family *family, int cmd)
 	return val;
 }
 
+void close_genl_sock(struct genl_sock *s)
+{
+	if (!s)
+		return;
+
+	CloseHandle(s->s_handle);
+}
