@@ -7,6 +7,9 @@ Unreleased
 -----------
  * drbdmeta: commands that only read the meta data (cbt-dump, dump-md,
    ...) now work on read-only devices
+ * drbdmeta: fix apply-al setting the bits past the end of the device
+   in the last bitmap word of each slot; DRBD counted them as out of
+   sync, and the SyncSource kept a standing out-of-sync count
 
  * WinDRBD: support for "drbd2" netlink family. "drbd" is still supported.
 
