@@ -67,6 +67,9 @@
 #include <linux/drbd_config.h>
 #include "linux/drbd_genl_userspace.h"
 #include <linux/drbd_limits.h>
+#ifdef WINDRBD
+#include <limits.h>    /* for PATH_MAX */
+#endif
 #include "drbdsetup_nl.h"
 #include "drbdtool_common.h"
 #include "drbd_strings.h"
