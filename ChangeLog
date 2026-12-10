@@ -16,6 +16,8 @@ Unreleased
    they set all bits of a bitmap slot
  * drbdadm: list the allowed values for an invalid enum option value
    instead of aborting with "buffer overflow detected"
+ * drbdmeta: repair-md clears a bitmap UUID in the node's own peer slot;
+   drbdadm passes the node-id from the configuration for that
 
  * WinDRBD: support for "drbd2" netlink family. "drbd" is still supported.
 
