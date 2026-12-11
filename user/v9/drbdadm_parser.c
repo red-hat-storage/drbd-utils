@@ -499,7 +499,7 @@ static void pe_valid_enums(const char **map, int nr_enums)
 
 	assert(size >= 3);
 
-	buffer = alloca(size);
+	buffer = alloca(size + 1);
 	p = buffer;
 	for (i = 0; i < nr_enums; i++) {
 		if (map[i])

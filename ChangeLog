@@ -14,6 +14,8 @@ Unreleased
    bits that an older apply-al left in the bitmap
  * drbdmeta: apply-al and forget-peer leave these bits clear also when
    they set all bits of a bitmap slot
+ * drbdadm: list the allowed values for an invalid enum option value
+   instead of aborting with "buffer overflow detected"
 
  * WinDRBD: support for "drbd2" netlink family. "drbd" is still supported.
 
