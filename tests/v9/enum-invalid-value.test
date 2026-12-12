@@ -1,0 +1,9 @@
+$ drbdadm -c enum-invalid-value.res dump r0 2>&1; echo $?
+
+   found __DRBD_NODE__ in environment
+   PRETENDING that I am >>undertest<<
+
+enum-invalid-value.res:3: Parse error: while parsing value ('call-pri-lost')
+for after-sb-1pri. Value is not valid.
+Allowed values are: disconnect | consensus | discard-secondary | call-pri-lost-after-sb | violently-as0p
+10
