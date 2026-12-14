@@ -382,6 +382,10 @@ struct genl_sock *genl_connect_to_family(struct genl_family *family, struct genl
 			break;
 		case CTRL_ATTR_FAMILY_NAME:
 			break;
+		case CTRL_ATTR_MAXATTR:
+			family->maxattr = nla_get_u32(nla);
+			dbg(2, "'%s' genl family maxattr: %d", family->name, family->maxattr);
+			break;
 #ifdef HAVE_CTRL_ATTR_VERSION
 		case CTRL_ATTR_VERSION:
 			family->version = nla_get_u32(nla);
@@ -461,4 +465,11 @@ bool genl_op_known(struct genl_family *family, int id)
 	return family->op_known[id];
 }
 
+void close_genl_sock(struct genl_sock *s)
+{
+	if (!s)
+		return;
+
+	close(s->s_fd);
+}
 /* Shared nla code from Lars has been moved to libnla.c */
