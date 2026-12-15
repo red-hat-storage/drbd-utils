@@ -100,10 +100,11 @@ enum drbd_nl_attr_set {
 	NL_SET_RENAME_RESOURCE_PARMS,
 	NL_SET_SUSPEND_IO_PARMS,
 	NL_SET_CBT_START_PARMS,
+	NL_SET_ATTACH_PARMS,
 	__NL_SET_MAX,
 };
 
-/* Fields of sets only the drbd2 family carries */
+/* Field ids of cbt-start-parms; the same in both families */
 #define NL_F_CBT_START_PARMS_BOOKMARK_ID	1
 
 /* The changed block tracking state of a device (cbt-status). */
@@ -214,14 +215,12 @@ struct drbd_nl_dialect {
 extern const struct drbd_nl_dialect *nl;
 
 extern const struct drbd_nl_dialect legacy_dialect;
-#ifndef WINDRBD
 extern const struct drbd_nl_dialect drbd2_dialect;
 
 int drbd2_put_address(struct msg_buff *msg, int attrtype, const void *sockaddr, int len);
 struct nlattr *drbd2_renumber_to_wire(struct msg_buff *msg, int attrtype,
 				      const struct nlattr *legacy_nest,
 				      enum drbd_nl_attr_set set);
-#endif
 
 /* Common helpers, drbdsetup_nl.c */
 bool drbd_nl_recv_error(const struct nlmsghdr *nlh, struct drbd_nl_outcome *out);
