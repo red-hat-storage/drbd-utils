@@ -24,6 +24,8 @@ progress_re = re.compile(
 
 host_name = os.uname()[1]
 output_json = False
+# Progress output; stderr when the result JSON goes to stdout (-o -).
+log_stream = sys.stdout
 this_prog_path = os.path.realpath(__file__)
 this_prog_name = os.path.basename(this_prog_path)
 
@@ -108,7 +110,6 @@ def check_fsck_tools() -> None:
 
     Populates the global available_fsck_tools set with tool names that are found.
     """
-    global available_fsck_tools
     unique_tools = set(FSCK_TOOLS.values())
     for tool in unique_tools:
         if shutil.which(tool) is not None:
@@ -650,6 +651,7 @@ class NoKpartxMappings:
 
 def log(*args, **kwargs):
     if not output_json:
+        kwargs.setdefault('file', log_stream)
         print(*args, **kwargs)
 
 
@@ -837,6 +839,7 @@ def parse_bitmap_for_peer(metadata_stream, peer_node_id: int) -> tuple:
     peer_pattern = re.compile(rf'peer\[{peer_node_id}\]\s*{{')
     bitmap_index_pattern = re.compile(r'bitmap-index\s+(-?\d+);')
     bm_byte_per_bit_pattern = re.compile(r'bm-byte-per-bit\s+(\d+);')
+    la_size_sect_pattern = re.compile(r'^la-size-sect\s+(\d+);')
 
     for raw_line in metadata_stream:
         line = raw_line.decode('utf-8').rstrip('\n')
@@ -855,16 +858,22 @@ def parse_bitmap_for_peer(metadata_stream, peer_node_id: int) -> tuple:
     if bitmap_index is None:
         raise RuntimeError(f'Peer with node-id {peer_node_id} not found in metadata')
 
+    la_size_sect = None
     for raw_line in metadata_stream:
         line = raw_line.decode('utf-8').rstrip('\n')
-        if bm_byte_per_bit is None:
-            match = bm_byte_per_bit_pattern.search(line)
-            if match:
-                bm_byte_per_bit = int(match.group(1))
-                break
+        match = la_size_sect_pattern.search(line)
+        if match:
+            la_size_sect = int(match.group(1))
+            continue
+        match = bm_byte_per_bit_pattern.search(line)
+        if match:
+            bm_byte_per_bit = int(match.group(1))
+            break
 
     if bm_byte_per_bit is None:
         raise RuntimeError('bm-byte-per-bit field not found in metadata')
+    if la_size_sect is None:
+        raise RuntimeError('la-size-sect field not found in metadata')
 
     # Now find and parse the bitmap[bitmap_index] section
     bitmap_pattern = re.compile(rf'bitmap\[{bitmap_index}\]\s*{{')
@@ -910,7 +919,41 @@ def parse_bitmap_for_peer(metadata_stream, peer_node_id: int) -> tuple:
     while metadata_stream.read(65536):
         pass
 
-    return (bm_byte_per_bit, bytes(result))
+    return (bm_byte_per_bit, clip_bitmap_to_device(
+        result, device_bits(la_size_sect, bm_byte_per_bit)))
+
+
+def warn_bitmap_mismatch(peer_name: str, oos_bitmap: tuple, drbd_oos_kib: int) -> None:
+    """Warn when the bitmap read from the snapshot differs from DRBD's own count;
+    DRBD writes its bitmap out lazily, so the snapshot may miss recent changes."""
+    bm_byte_per_bit, bitmap_data = oos_bitmap
+    if bm_byte_per_bit is None:
+        return
+    bits = sum(1 for _ in iterate_oos_offsets(bm_byte_per_bit, bitmap_data))
+    bitmap_kib = bits * bm_byte_per_bit // 1024
+    if bitmap_kib != drbd_oos_kib:
+        warn(f'{host_name}-{peer_name}: the on-disk bitmap marks {bitmap_kib} KiB '
+             f'out of sync, DRBD reports {drbd_oos_kib} KiB; the analysis below '
+             f'uses the on-disk bitmap')
+
+
+def device_bits(la_size_sect: int, bm_byte_per_bit: int) -> int:
+    """Number of bitmap bits that cover the DRBD device of la_size_sect sectors."""
+    sectors_per_bit = bm_byte_per_bit // 512
+    return (la_size_sect + sectors_per_bit - 1) // sectors_per_bit
+
+
+def clip_bitmap_to_device(bitmap: bytearray, bm_bits: int) -> bytes:
+    """Drop the bits past the device end: dump-md prints the bitmap area padded
+    to 4 KiB as slot words, and DRBD ignores the bits beyond bm_bits."""
+    n_words = (bm_bits + 63) // 64
+    del bitmap[n_words * 8:]
+    tail = bm_bits % 64
+    if tail and len(bitmap) == n_words * 8:
+        last = int.from_bytes(bitmap[-8:], byteorder='little')
+        last &= (1 << tail) - 1
+        bitmap[-8:] = last.to_bytes(8, byteorder='little')
+    return bytes(bitmap)
 
 
 def get_oos_bitmap(res_json: dict, peer: str, snapshot_path: str) -> tuple:
@@ -1011,6 +1054,8 @@ def verify_res(res_json: dict, peers, level2: bool, skip_verify: bool = False) -
             oos_update = json_key_to_frozenset(peer_result[res_name]['oos'])
             result_json['oos'].update(oos_update)
             log_peer_result(oos_update)
+            for w in peer_result[res_name].get('warnings', []):
+                warn(f'{peer_name} [remote]: {w}')
 
     return result_json
 
@@ -2070,6 +2115,8 @@ def process_res(res_json: dict, peers, level2: bool, skip_verify: bool = False) 
             if oos_dict['value_KiB'] > 0 and host_name in connection_hosts:
                 [peer_name] = connection_hosts - {host_name}
                 local_bitmaps[peer_name] = get_oos_bitmap(res_json, peer_name, snapshot.snapshot_path)
+                warn_bitmap_mismatch(peer_name, local_bitmaps[peer_name],
+                                     oos_dict['value_KiB'])
 
         # Without a snapshot, kpartx-on-a-live-backing-device is
         # unsafe (concurrent writes during fsck), so substitute a
@@ -2091,7 +2138,7 @@ def process_res(res_json: dict, peers, level2: bool, skip_verify: bool = False) 
                             log(f'   {part_name} ({fsck_info["fstype"]}): '
                                 f'{fsck_info["errors"]} errors, {fsck_info["warnings"]} warnings')
                 else:
-                    log(f'\r Filesystem check: no supported filesystems found\x1b[K')
+                    log('\r Filesystem check: no supported filesystems found\x1b[K')
             else:
                 local_fsck_results = {}
                 log(' Filesystem check skipped: no snapshot available')
@@ -2554,8 +2601,28 @@ def _node_role(status: Optional[list], res_name: str, node: str,
     return (None, None)
 
 
+def _connection_of(connections: list, s: dict) -> Optional[dict]:
+    nodes = sorted([_short_node(s['source']), _short_node(s['target'])])
+    return next((c for c in connections if c['nodes'] == nodes), None)
+
+
+def _direction_conflicts(src: str, tgt: str, target_role: Optional[str],
+                         conn: Optional[dict]) -> list:
+    """Why the entropy based direction may be the wrong one: the target is in
+    use as Primary, or its filesystems check clean while the source's do not."""
+    reasons = []
+    if target_role == 'Primary':
+        reasons.append(f'target {tgt} is the current Primary')
+    fsck = {f.get('node'): f for f in (conn or {}).get('fsck', [])}
+    t_fsck, s_fsck = fsck.get(tgt), fsck.get(src)
+    if t_fsck and s_fsck and not t_fsck.get('errors') and s_fsck.get('errors'):
+        reasons.append(f'filesystem check: target {tgt} is clean, source {src} '
+                       f'has {s_fsck["errors"]} error(s)')
+    return reasons
+
+
 def _suggestion_v2(s: dict, role_status: Optional[list], res_name: str,
-                   invoked_on: str) -> dict:
+                   invoked_on: str, conn: Optional[dict] = None) -> dict:
     # Node identifiers are normalised to the short form; commands keep the
     # drbdsetup-native name (source/target derive the pair -- the 'connection'
     # string uses '-', ambiguous since node names contain '-').
@@ -2580,7 +2647,15 @@ def _suggestion_v2(s: dict, role_status: Optional[list], res_name: str,
             f"target {tgt} is currently Primary"
             f"{f' ({disk})' if disk else ''}; resyncing onto it discards data "
             f"in use and can violate cache coherency for current users of the "
-            f"device -- take it out of service (Secondary, stop users) first")
+            f"device -- take it out of service (Secondary, stop users) first, "
+            f"or resync in the other direction (see 'alternative')")
+    reasons = _direction_conflicts(src, tgt, role, conn)
+    if reasons:
+        out['direction_conflict'] = reasons
+        out['alternative'] = {
+            'source': tgt, 'target': src,
+            'commands': generate_resync_commands(res_name, s['target'], s['source'],
+                                                 invoked_on)}
     return out
 
 
@@ -2627,8 +2702,9 @@ def _resource_v2(name: str, res_data: dict, initial_status: Optional[list],
         'snapshot_used': any(v.get('snapshot') for v in oos.values()),
         'datasets': datasets,
         'connections': connections,
-        'resync_suggestions': [_suggestion_v2(s, role_status, name, invoked_on)
-                               for s in res_data.get('resync_suggestions', [])],
+        'resync_suggestions': [
+            _suggestion_v2(s, role_status, name, invoked_on, _connection_of(connections, s))
+            for s in res_data.get('resync_suggestions', [])],
         'warnings': res_data.get('warnings', []),
     }
     if res_data.get('dataset_error'):
@@ -2736,9 +2812,14 @@ def _report_overview(data: dict) -> None:
     warns = sum(1 for r in res if r.get('warnings'))
     meta_affected = sum(1 for r in res
                         if r.get('summary', {}).get('metadata_affected'))
+    direction_conflicts = sum(1 for r in res for s in r.get('resync_suggestions', [])
+                              if s.get('direction_conflict'))
     if role_conflicts:
         print(f'!!! {role_conflicts} resync suggestion(s) target a Primary '
               f'(role conflict -- see the actions report)')
+    if direction_conflicts:
+        print(f'!!! {direction_conflicts} resync suggestion(s) have an alternative '
+              f'direction: the target is Primary or checks clean')
     if meta_affected:
         print(f'{meta_affected} resource(s) have filesystem metadata out of sync')
     if warns:
@@ -2779,8 +2860,16 @@ def _report_actions(data: dict) -> None:
             if _entropy_tie(res, s):
                 flags.append('entropy TIED -- direction is a guess, decide manually')
             suffix = f'   [{"; ".join(flags)}]' if flags else ''
+            for why in s.get('direction_conflict', []):
+                if s.get('role_conflict') and why.endswith('current Primary'):
+                    continue    # the ROLE CONFLICT line says it already
+                print(f'      !!! entropy direction questionable: {why}')
             for cmd in s.get('commands', []):
                 print(f'      $ {cmd}{suffix}')
+            alt = s.get('alternative')
+            if alt:
+                for cmd in alt.get('commands', []):
+                    print(f'      $ {cmd}   [alternative: sync from {alt["source"]}]')
     not_analyzed = [r for r in data.get('resources', [])
                     if r.get('status') in ('skipped', 'diskless')]
     if not_analyzed:
@@ -2818,6 +2907,37 @@ def run_report(level: str, path: Optional[str]) -> int:
     return 0
 
 
+def default_result_file_name(res_names: Optional[list],
+                             when: datetime.datetime) -> str:
+    """drbd-verify-result_<host>_<resources>_<time>.json, so that results
+    collected from several hosts and parallel runs keep apart."""
+    if not res_names:
+        label = 'all'
+    else:
+        label = '+'.join(res_names)
+        if len(res_names) > 1 and len(label) > 100:
+            label = f'{res_names[0]}+{len(res_names) - 1}-more'
+    label = re.sub(r'[^A-Za-z0-9._+-]', '_', label)
+    stamp = when.strftime('%Y-%m-%d_%H%M%S')
+    return f'drbd-verify-result_{_short_node(host_name)}_{label}_{stamp}.json'
+
+
+def unused_path(path: str) -> str:
+    """path, or path with a -2, -3, ... suffix before the extension if it exists."""
+    base, ext = os.path.splitext(path)
+    n = 1
+    while os.path.lexists(path):
+        n += 1
+        path = f'{base}-{n}{ext}'
+    return path
+
+
+def write_result_file(path: str, result: dict) -> None:
+    with open(path + '.tmp', 'w') as f:
+        f.write(json.dumps(result, indent=4))
+    os.rename(path + '.tmp', path)
+
+
 _DESCRIPTION = """\
 Run DRBD online verifies across all resources of this host (or only those
 given with -r/--resource) and analyse any out-of-sync (OOS) blocks.
@@ -2827,8 +2947,10 @@ every pairwise verify needed to compare all nodes (1 for 2 nodes, 3 for 3,
 6 for 4, ...). For each OOS block it reports the affected files where it
 can, uses the Shannon entropy of the differing blocks and filesystem
 checks to gauge impact, and recommends a resync direction (use --do-it to
-execute it). Results are written to a schema_version 2 JSON file,
-drbd-verify-result_YYYY-MM-DD_HHMM.json, in the current directory.
+execute it). Results are written to a schema_version 2 JSON file, by
+default drbd-verify-result_<host>_<resources>_YYYY-MM-DD_HHMMSS.json in the
+current directory; -o names another file or directory, -o - prints the
+result to stdout only.
 """
 
 _EPILOG = """\
@@ -2845,7 +2967,15 @@ examples:
   drbd-verify.py                         verify every local resource
   drbd-verify.py -r res0 res1            verify only res0 and res1
   drbd-verify.py -r res0 --skip-verify   analyse the CURRENT OOS of res0
-  drbd-verify.py --report actions drbd-verify-result_2026-07-11_0021.json
+  drbd-verify.py -r res0 -o /var/tmp/    result file in /var/tmp/
+  drbd-verify.py -r res0 -o - > res0.json
+                                         result to stdout, progress to stderr
+  drbd-verify.py --report actions drbd-verify-result_node1_res0_2026-07-11_002105.json
+
+result file names:
+  <resources> is the resource name, several joined with '+', or 'all'
+  without -r. An existing file is not overwritten: a -2, -3, ... suffix is
+  added. A file named with -o is overwritten.
 
 requirements:
   Passwordless SSH (keys + ssh-agent) to every peer: for the pairwise
@@ -2888,7 +3018,7 @@ class _LongHelp(argparse.Action):
 
 def main() -> int:
     global output_json, forward_map_limit, forward_map_inode_limit, map_file_names
-    global skip_file_analysis
+    global skip_file_analysis, log_stream
     result_json = {}
 
     arg_parser = argparse.ArgumentParser(
@@ -2903,6 +3033,13 @@ def main() -> int:
     arg_parser.add_argument('-r', '--resource', dest='res_names', type=str, nargs='*',
                             help='Operate only on the specified resource(s). '
                                  '--entropy-only and --fsck-only require exactly one.')
+    arg_parser.add_argument('-o', '--output', dest='output', metavar='PATH',
+                            help='Where to write the result JSON: a file, a '
+                                 'directory (default file name inside it), or '
+                                 "'-' for stdout only (progress then goes to "
+                                 'stderr, and no partial result is kept if the '
+                                 'run is interrupted). Default: the current '
+                                 'directory.')
     arg_parser.add_argument('--skip-verify', dest='skip_verify', action='store_true',
                             help='Skip the drbdsetup verify step and analyze the '
                                  'currently out-of-sync blocks as reported by DRBD')
@@ -2915,7 +3052,8 @@ def main() -> int:
     arg_parser.add_argument('--peers', dest='peers', type=str, nargs='*',
                             help=argparse.SUPPRESS)
     arg_parser.add_argument('--do-it', dest='do_it', action='store_true',
-                            help='Execute the suggested resync commands')
+                            help='Execute the suggested resync commands, except '
+                                 'those that would resync onto a Primary')
     arg_parser.add_argument('--forward-map-inode-limit', dest='forward_map_inode_limit',
                             type=str, default=None, metavar='N',
                             help='Used-inode ceiling for the forward-mapping '
@@ -2952,6 +3090,8 @@ def main() -> int:
                                  '(default: stdin).')
     args = arg_parser.parse_args()
     output_json = args.json
+    if args.output == '-':
+        log_stream = sys.stderr
     if args.report:
         return run_report(args.report, args.report_file)
     map_file_names = args.map_file_names
@@ -3033,7 +3173,14 @@ def main() -> int:
         print(json.dumps(fsck_results))
         return 0
 
-    result_file_name = datetime.datetime.now().strftime('drbd-verify-result_%Y-%m-%d_%H%M.json')
+    if args.level2 or args.output == '-':
+        result_file_name = None
+    elif args.output is None or os.path.isdir(args.output):
+        name = default_result_file_name(args.res_names, datetime.datetime.now())
+        result_file_name = unused_path(
+            os.path.join(args.output, name) if args.output else name)
+    else:
+        result_file_name = args.output
     skipped_resources = []
 
     def render(final_status, generated_at):
@@ -3063,11 +3210,9 @@ def main() -> int:
         res_json['warnings'] = list(_warnings)
         if res_json['oos'] or args.level2:
             result_json[res_name] = res_json
-        if not args.level2:
+        if result_file_name:
             # Incremental (crash-safe) write; final status not yet known.
-            with open(result_file_name + '.tmp', 'w') as f:
-                f.write(json.dumps(render(None, None), indent=4))
-            os.rename(result_file_name + '.tmp', result_file_name)
+            write_result_file(result_file_name, render(None, None))
 
     if args.level2:
         # Internal wire format consumed by the parent's json_key_to_frozenset.
@@ -3079,25 +3224,29 @@ def main() -> int:
     # out-of-sync counts (e.g. stale bitmap bits cleared).
     final_status = drbdsetup_json('status')
     out = render(final_status, datetime.datetime.now().isoformat(timespec='seconds'))
-    with open(result_file_name + '.tmp', 'w') as f:
-        f.write(json.dumps(out, indent=4))
-    os.rename(result_file_name + '.tmp', result_file_name)
-    log(f'all results as JSON (also in file {result_file_name}):')
+    if result_file_name:
+        write_result_file(result_file_name, out)
+        log(f'all results as JSON (also in file {result_file_name}):')
     print(json.dumps(out, indent=4))
+    sys.stdout.flush()
 
     # Execute resync commands if --do-it was specified
     if args.do_it:
-        for res_name, res_data in result_json.items():
-            suggestions = res_data.get('resync_suggestions', [])
-            for suggestion in suggestions:
+        for res in out['resources']:
+            for suggestion in res.get('resync_suggestions', []):
+                if suggestion.get('role_conflict'):
+                    log(f'\nNot executing, target {suggestion["target"]} of '
+                        f'{res["name"]} is Primary: '
+                        f'{"; ".join(suggestion.get("commands", []))}')
+                    continue
                 for cmd in suggestion.get('commands', []):
                     log(f'\nExecuting: {cmd}')
                     # Commands may be local drbdadm or ssh commands
-                    result = subprocess.run(cmd, shell=True)
+                    result = subprocess.run(cmd, shell=True, stdout=log_stream)
                     if result.returncode != 0:
                         log(f'  Command failed with exit code {result.returncode}')
                     else:
-                        log(f'  Command completed successfully')
+                        log('  Command completed successfully')
 
     return 0
 
