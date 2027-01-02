@@ -36,11 +36,6 @@
 #include <comparators.h>
 #include <bounds.h>
 
-extern "C"
-{
-    #include <unistd.h>
-}
-
 const std::string DisplayController::INITIAL_WAIT_MSG   = "Reading initial DRBD state";
 
 // @throws std::bad_alloc, std::logic_error
@@ -61,9 +56,9 @@ DisplayController::DisplayController(
     term_ctl_mgr = mon_env.sys_api->create_terminal_control();
 
     dsp_comp_hub_mgr = std::unique_ptr<ComponentsHub>(new ComponentsHub());
-    dsp_io_mgr = std::unique_ptr<DisplayIo>(new DisplayIo(STDOUT_FILENO));
+    dsp_io_mgr = mon_env.sys_api->create_display_io();
     dsp_shared_mgr = std::unique_ptr<SharedData>(new SharedData());
-    term_size_mgr = std::unique_ptr<PosixTermSize>(new PosixTermSize());
+    term_size_mgr = mon_env.sys_api->create_term_size_handler();
     dsp_styles_mgr = std::unique_ptr<DisplayStyleCollection>(new DisplayStyleCollection());
     ansi_ctl_mgr = std::unique_ptr<AnsiControl>(new AnsiControl());
     {
@@ -82,6 +77,7 @@ DisplayController::DisplayController(
     dsp_comp_hub_mgr->dsp_io            = dsp_io_mgr.get();
     dsp_comp_hub_mgr->dsp_shared        = dsp_shared_mgr.get();
     dsp_comp_hub_mgr->term_size         = dynamic_cast<TermSize*> (term_size_mgr.get());
+    dsp_comp_hub_mgr->term_ctl          = dynamic_cast<TerminalControl*> (term_ctl_mgr.get());
     dsp_comp_hub_mgr->rsc_map           = &rsc_map_ref;
     dsp_comp_hub_mgr->prb_rsc_map       = &prb_rsc_map_ref;
     dsp_comp_hub_mgr->log               = mon_env.log.get();
@@ -125,6 +121,7 @@ DisplayController::DisplayController(
     dsp_comp_hub_mgr->global_cmd_exec   = dynamic_cast<GlobalCommands*> (global_cmd_exec_mgr.get());
 
     dsp_comp_hub_mgr->sub_proc_queue->set_observer(&sub_proc_obs_ref);
+    dsp_comp_hub_mgr->sub_proc_queue->set_message_log(mon_env.log.get());
 
     // Sub process queue configuration
     sub_proc_queue_mgr->set_discard_succeeded_tasks(mon_env.config->discard_succ_tasks);
@@ -278,23 +275,6 @@ DisplayController::DisplayController(
 
     }
 
-    {
-        AnsiControl* ansi_ctl = dsp_comp_hub_mgr->ansi_ctl;
-        DisplayIo* dsp_io = dsp_comp_hub_mgr->dsp_io;
-        dsp_io->write_text(ansi_ctl->ANSI_ALTBFR_ON.c_str());
-        dsp_io->write_text(ansi_ctl->ANSI_CURSOR_OFF.c_str());
-        if (mon_env.config->enable_mouse_nav)
-        {
-            dsp_io->write_text(ansi_ctl->ANSI_MOUSE_ON.c_str());
-        }
-        dsp_io->write_text(ansi_ctl->ANSI_CLEAR_SCREEN.c_str());
-        dsp_io->flush();
-
-        // From here on, all display output is painted into the screen buffer, so that only
-        // the parts of the terminal that actually change are updated
-        dsp_io->enable_screen_buffer(dsp_comp_hub_mgr->term_cols, dsp_comp_hub_mgr->term_rows);
-    }
-
     dsp_comp_hub_mgr->verify();
 
     dspid::initialize_display_ids(*dsp_map);
@@ -379,6 +359,22 @@ void DisplayController::initialize()
             "The system call to adjust the terminal mode failed. The user interface may not work properly."
         );
     }
+
+    {
+        AnsiControl* ansi_ctl = dsp_comp_hub_mgr->ansi_ctl;
+        DisplayIo* dsp_io = dsp_comp_hub_mgr->dsp_io;
+        dsp_io->write_text(ansi_ctl->ANSI_ALTBFR_ON.c_str());
+        dsp_io->write_text(ansi_ctl->ANSI_CURSOR_OFF.c_str());
+
+        term_ctl_mgr->enableMouseNavigation(mon_env.config->enable_mouse_nav);
+
+        dsp_io->write_text(ansi_ctl->ANSI_CLEAR_SCREEN.c_str());
+        dsp_io->flush();
+
+        // From here on, all display output is painted into the screen buffer, so that only
+        // the parts of the terminal that actually change are updated
+        dsp_io->enable_screen_buffer(dsp_comp_hub_mgr->term_cols, dsp_comp_hub_mgr->term_rows);
+    }
 }
 
 void DisplayController::enter_initial_display()
@@ -435,7 +431,8 @@ void DisplayController::terminal_size_changed()
     display();
 }
 
-void DisplayController::terminal_size_changed_impl() noexcept
+// @throws std::bad_alloc
+void DisplayController::terminal_size_changed_impl()
 {
     ComponentsHub& dsp_comp_hub = *(dsp_comp_hub_mgr.get());
 
@@ -450,16 +447,14 @@ void DisplayController::terminal_size_changed_impl() noexcept
             DisplayConsts::CMD_LINE_X,
             dsp_comp_hub.term_rows - DisplayConsts::CMD_LINE_Y
         );
-        dsp_comp_hub.command_line->set_field_length(dsp_comp_hub.term_cols - DisplayConsts::CMD_LINE_X + 1);
+        // The application working indicator is displayed at the end of the command line, after a separator
+        // symbol that follows the input field: The separator, a space and the indicator take up the last
+        // HOURGLASS_X + 2 columns
+        dsp_comp_hub.command_line->set_field_length(
+            dsp_comp_hub.term_cols - DisplayConsts::CMD_LINE_X + 1 - (DisplayConsts::HOURGLASS_X + 2)
+        );
 
-        try
-        {
-            dsp_comp_hub.dsp_io->set_screen_dimensions(dsp_comp_hub.term_cols, dsp_comp_hub.term_rows);
-        }
-        catch (std::bad_alloc&)
-        {
-            // Out of memory, continue with the screen buffer's previous dimensions
-        }
+        dsp_comp_hub.dsp_io->set_screen_dimensions(dsp_comp_hub.term_cols, dsp_comp_hub.term_rows);
     }
 }
 
@@ -489,8 +484,29 @@ void DisplayController::mouse_action(MouseEvent& mouse)
 {
     if (dsp_comp_hub_mgr->have_term_size && dsp_comp_hub_mgr->config->enable_mouse_nav)
     {
-        active_display->mouse_action(mouse);
-        cond_refresh_display();
+        // Clicking a hotkey in the hotkey bar has the same effect as pressing the key
+        uint32_t hotkey = KeyCodes::NONE;
+        if (mouse.button == MouseEvent::button_id::BUTTON_01 &&
+            mouse.event == MouseEvent::event_id::MOUSE_RELEASE &&
+            mouse.coord_row == dsp_comp_hub_mgr->term_rows)
+        {
+            hotkey = dsp_comp_hub_mgr->dsp_common->get_hotkey_at(mouse.coord_column);
+        }
+
+        if (hotkey != KeyCodes::NONE)
+        {
+            key_pressed(hotkey);
+        }
+        else
+        {
+            // The list of commands is displayed on top of the active display while a command is entered
+            if (!(active_display->is_command_line_active() &&
+                dsp_comp_hub_mgr->dsp_common->command_pane_mouse_action(mouse)))
+            {
+                active_display->mouse_action(mouse);
+            }
+            cond_refresh_display();
+        }
     }
     dsp_comp_hub_mgr->dsp_io->flush();
 }
@@ -507,6 +523,10 @@ void DisplayController::display()
         {
             refresh_display_flag = false;
             active_display->display();
+            if (active_display->is_command_line_active())
+            {
+                dsp_comp_hub.dsp_common->display_command_pane();
+            }
             ++loop_guard;
         }
         while (refresh_display_flag && loop_guard < MAX_DSP_REFRESH_LOOPS);
@@ -593,6 +613,15 @@ bool DisplayController::switch_to_display(const std::string& display_name)
         switched = true;
     }
     return switched;
+}
+
+void DisplayController::get_display_names(std::vector<std::string>& names)
+{
+    DisplayMap::KeysIterator name_iter(*dsp_map);
+    while (name_iter.has_next())
+    {
+        names.push_back(*(name_iter.next()));
+    }
 }
 
 void DisplayController::switch_to_display(const DisplayId::display_page display_id)
