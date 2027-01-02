@@ -53,6 +53,13 @@ Unreleased
    32 MiB
  * drbdmeta: restore-md and verify-dump reject a repeat count below 1
    in a dump; restore-md accepted it and moved the following bits
+ * drbdmeta: fix dump-md on a bitmap area larger than 16 GiB (16 TiB of
+   data with 31 peers): the word count and bits-set wrapped at 32 bit
+ * drbdmeta: dump-md reads the bitmap area once instead of once per
+   bitmap slot, unless the dump text of the slots would exceed 64 MiB
+ * drbdmeta: dump-md formats a bitmap without long runs in about half
+   the time
+ * drbdmeta: forget-peer refuses the node's own node-id
  * SELinux: allow drbd_t to read /proc/net, so drbdadm adjust finds the
    local IPv6 address when it runs as drbd_t, such as from Pacemaker
  * SELinux: allow drbdadm to reach the DRBD Proxy 4.0 control socket, so
@@ -108,6 +115,7 @@ Unreleased
    detected when attaching to a connected device
  * spec: enable SELinux on SLES 16+; require bash-completion only
    conditionally; no rich pacemaker dependency on SLES 12
+ * drbdmon: Add command completion and a dynamic clickable hotkey bar
 
 9.35.0
 -----------
